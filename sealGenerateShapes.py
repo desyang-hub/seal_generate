@@ -12,8 +12,9 @@ sealGenerateShapes.py
    - upper_mid：标题沿上环展开 + 中间一行文本
    - mid_only：无上环，中间一行印章标题
    椭圆印章同样保留下环随机数字。
-6. 使用 multiprocessing.Pool 多进程并发生成，提升批量生成效率；
-7. 输出结构：纯印章保存到 {make_path}/seals/{index}.jpg，
+6. 红/蓝印章按比例生成，每张印章颜色随机变化，并叠加纹理磨损效果；
+7. 使用 multiprocessing.Pool 多进程并发生成，提升批量生成效率；
+8. 输出结构：纯印章保存到 {make_path}/seals/{index}.jpg，
    合成印章保存到 {make_path}/images/{index}.jpg，二者文件名同名且尺寸一致；
    同时生成 {make_path}/labels.txt，每行格式为：文件名,标签（每个印章仅一行，不带目录路径）。
 
@@ -23,9 +24,11 @@ sealGenerateShapes.py
 
 import os
 import random
+import colorsys
 from bisect import bisect_left
 from math import pi, cos, sin, tan, atan2, degrees, hypot
 from multiprocessing import get_context
+import numpy as np
 from PIL import Image, ImageFont, ImageDraw, ImageFilter
 
 
@@ -109,6 +112,7 @@ class Stamp:
                  ellipse_type=None,  # 椭圆布局：upper_only / upper_mid / mid_only
                  ellipse_Rx=250,  # 椭圆长轴半径
                  ellipse_Ry=160,  # 椭圆短轴半径
+                 ellipse_rotate_range=(-180, 180),  # 椭圆印章随机旋转角度范围（度）
                  save_name='stamp'
                  ):
 
@@ -121,6 +125,7 @@ class Stamp:
         self.ellipse_type = ellipse_type  # 椭圆布局
         self.ellipse_Rx = ellipse_Rx  # 椭圆长轴半径
         self.ellipse_Ry = ellipse_Ry  # 椭圆短轴半径
+        self.ellipse_rotate_range = ellipse_rotate_range  # 椭圆印章随机旋转角度范围
         self.save_name = save_name
 
         self.fill = fill  # 印章颜色
@@ -295,8 +300,32 @@ class Stamp:
             self.draw_char_at(image, char, center, angle, self.fill, self.en_font,
                               font_size, self.font_xratio_down, self.stroke_width_down)
 
+    def apply_ink_texture(self, image):
+        """使用纹理图模拟油墨不均匀、局部缺墨/磨损效果。"""
+        try:
+            tex_src = self.img_wl.convert('L') if getattr(self, 'img_wl', None) is not None \
+                else Image.open(self.img_wl_path).convert('L')
+        except Exception:
+            return image
+
+        # 随机旋转并缩放纹理，增加每张印章的纹理差异（空白区域填充白色）
+        tex = tex_src.rotate(random.randint(0, 360), resample=Image.BICUBIC, expand=True, fillcolor=255)
+        tex = tex.resize(image.size, resample=Image.BICUBIC)
+        tex = tex.filter(ImageFilter.GaussianBlur(random.uniform(0.3, 1.0)))
+
+        tex_arr = np.asarray(tex, dtype=np.float32) / 255.0
+        # 高亮区域保持完整油墨，暗斑/划痕区域降低透明度
+        t = np.clip((tex_arr - 0.05) / 0.55, 0.0, 1.0)
+        strength = random.uniform(0.22, 0.55)
+        factor = np.maximum(0.5, 1.0 - strength * (1.0 - t))
+
+        alpha = np.asarray(image.getchannel('A'), dtype=np.float32)
+        new_alpha = np.clip(alpha * factor, 0, 255).astype(np.uint8)
+        image.putalpha(Image.fromarray(new_alpha))
+        return image
+
     def draw_circle_stamp(self):
-        # 打开纹理图像（目前未实际使用纹理效果）
+        # 打开纹理图像
         self.img_wl = Image.open(self.img_wl_path)
         # 图像初始设置为None
         self.img = None
@@ -354,10 +383,10 @@ class Stamp:
         if random.uniform(0, 1) < 0.5:
             img = img.rotate(random.randint(0, 360), fillcolor=(255, 255, 255, 0))
 
-        self.img = img.filter(ImageFilter.GaussianBlur(0.6))
+        self.img = self.apply_ink_texture(img).filter(ImageFilter.GaussianBlur(0.6))
 
     def draw_ellipse_stamp(self):
-        # 打开纹理图像（目前未实际使用纹理效果）
+        # 打开纹理图像
         self.img_wl = Image.open(self.img_wl_path)
         self.img = None
         self.join_img = None
@@ -390,7 +419,28 @@ class Stamp:
         if self.words_down:
             self.draw_ellipse_lower_text(img, self.words_down)
 
-        self.img = img.filter(ImageFilter.GaussianBlur(0.6))
+        # 随机旋转，模拟真实盖印时椭圆印章的倾斜角度
+        angle_low, angle_high = self.ellipse_rotate_range
+        if angle_low > angle_high:
+            angle_low, angle_high = angle_high, angle_low
+        rotate_angle = random.uniform(angle_low, angle_high)
+        if abs(rotate_angle) > 1e-6:
+            img = img.rotate(rotate_angle, resample=Image.BICUBIC,
+                             fillcolor=(255, 255, 255, 0), expand=True)
+
+        # 裁掉旋转后产生的透明空白边缘，留白在小范围内随机
+        alpha_bbox = img.split()[3].getbbox()
+        if alpha_bbox:
+            pad = random.randint(2, 10)
+            crop_box = (
+                max(0, alpha_bbox[0] - pad),
+                max(0, alpha_bbox[1] - pad),
+                min(img.width, alpha_bbox[2] + pad),
+                min(img.height, alpha_bbox[3] + pad),
+            )
+            img = img.crop(crop_box)
+
+        self.img = self.apply_ink_texture(img).filter(ImageFilter.GaussianBlur(0.6))
 
     def draw_stamp(self):
         if self.shape == 'ellipse':
@@ -430,7 +480,9 @@ class Stamp:
                 background = background.resize((b_w, b_h))
 
             # 对印章进行随机缩放，同时保证印章不超过目标裁剪区域
-            scale_factor = random.uniform(0.4, 1)
+            # 椭圆印章适当提高填充比例，减小周围留白
+            scale_low = 0.85 if self.shape == 'ellipse' else 0.4
+            scale_factor = random.uniform(scale_low, 1)
             scale_factor = min(scale_factor, target_w / f_w, target_h / f_h)
             f_w, f_h = max(1, int(f_w * scale_factor)), max(1, int(f_h * scale_factor))
             foreground = foreground.resize((f_w, f_h))
@@ -580,6 +632,23 @@ def get_random_number(char_len=(3, 8)):
     return ''.join(random.choices('0123456789', k=length))
 
 
+def random_stamp_color(color_name):
+    """生成带随机色相/明度/透明度变化的印章颜色。"""
+    if color_name == 'blue':
+        # 蓝色系：偏蓝到深蓝/靛蓝
+        hue = random.uniform(0.56, 0.64)  # 约 202°~230°
+        sat = random.uniform(0.72, 1.0)
+        val = random.uniform(0.55, 0.92)
+    else:
+        # 红色系：正红到朱红/暗红
+        hue = random.uniform(-0.015, 0.04) % 1.0  # 约 355°~14°
+        sat = random.uniform(0.75, 1.0)
+        val = random.uniform(0.75, 1.0)
+    r, g, b = colorsys.hsv_to_rgb(hue, sat, val)
+    alpha = random.randint(200, 240)
+    return int(r * 255), int(g * 255), int(b * 255), alpha
+
+
 # 纯印章与合成印章的保存文件夹名称
 SEAL_DIR_NAME = 'seals'
 IMAGE_DIR_NAME = 'images'
@@ -614,14 +683,14 @@ def render_one(task):
         stamp.shape = shape
 
         ############# 公共随机参数 #############
-        red_color = (255 - random.randint(0, 10), 0 + random.randint(0, 10), 0 + random.randint(0, 10),
-                     180 + random.randint(-10, 10))
-        stamp.fill = red_color
+        color_name = weighted_choice(config['color_ratio'], 'color_ratio')
+        stamp.fill = random_stamp_color(color_name)
         stamp.edge = random.randint(4, 6)
         stamp.img_wl_path = random.choice(config['wl_image_path_list'])
         stamp.ch_font = random.choice(config['font_path_list'])
         stamp.img_bg_path = random.choice(config['bg_image_path_list'])
         stamp.join_size_range = config['join_size_range']
+        stamp.ellipse_rotate_range = config['ellipse_rotate_range']
         stamp.save_name = str(index)
         stamp.words_up = ''
         stamp.words_mid = ''
@@ -708,12 +777,12 @@ def render_one(task):
 
         return {
             'ok': True, 'index': index, 'title': title, 'shape': shape, 'ellipse_type': ellipse_type,
-            'mid': mid_title, 'down': words_down, 'label': label_text, 'error': None
+            'color': color_name, 'mid': mid_title, 'down': words_down, 'label': label_text, 'error': None
         }
     except Exception as e:
         return {
             'ok': False, 'index': index, 'title': title, 'shape': None, 'ellipse_type': None,
-            'mid': None, 'down': None, 'label': '', 'error': repr(e)
+            'color': None, 'mid': None, 'down': None, 'label': '', 'error': repr(e)
         }
 
 
@@ -726,6 +795,8 @@ def run_generate(title_txt_path,
                  shape_ratio={'circle': 0.5, 'ellipse': 0.5},
                  ellipse_type_ratio={'upper_only': 0.4, 'upper_mid': 0.3, 'mid_only': 0.3},
                  ellipse_aspect_range=(1.3, 1.7),
+                 ellipse_rotate_range=(-180, 180),
+                 color_ratio={'red': 0.65, 'blue': 0.35},
                  wl_path='wl_images',
                  bg_path='bg_images',
                  font_path='fonts'):
@@ -755,14 +826,36 @@ def run_generate(title_txt_path,
         raise ValueError(f'椭圆长宽比范围必须大于1: {ellipse_aspect_range}')
     ellipse_aspect_range = (aspect_low, aspect_high)
 
+    rotate_low, rotate_high = ellipse_rotate_range
+    if rotate_low > rotate_high:
+        rotate_low, rotate_high = rotate_high, rotate_low
+    ellipse_rotate_range = (rotate_low, rotate_high)
+
+    valid_colors = {'red', 'blue'}
+    if not any(k in valid_colors and float(v) > 0 for k, v in color_ratio.items()):
+        raise ValueError(f'color_ratio 配置无效: {color_ratio}')
+
     os.makedirs(make_path, exist_ok=True)
 
-    wl_image_path_list = get_files_list(wl_path)
+    try:
+        wl_image_path_list = get_files_list(wl_path)
+    except FileNotFoundError:
+        wl_image_path_list = []
+
+    # 没有纹理图片时自动生成程序化纹理，保证脚本可以直接运行
+    if not wl_image_path_list:
+        os.makedirs(wl_path, exist_ok=True)
+        from generateTextures import generate_procedural_texture
+        for i in range(4):
+            tex = generate_procedural_texture(400, 500, seed=2024 + i)
+            tex_path = os.path.join(wl_path, f'wl_auto_{i}.png')
+            tex.save(tex_path)
+            wl_image_path_list.append(tex_path)
+        print(f'未找到纹理图片，已自动生成 {len(wl_image_path_list)} 张到: {wl_path}')
+
     bg_image_path_list = get_files_list(bg_path)
     font_path_list = get_files_list(font_path)
 
-    if not wl_image_path_list:
-        raise ValueError(f'纹理图片目录为空: {wl_path}')
     if not bg_image_path_list:
         raise ValueError(f'背景图片目录为空: {bg_path}')
     if not font_path_list:
@@ -779,6 +872,8 @@ def run_generate(title_txt_path,
         'shape_ratio': shape_ratio,
         'ellipse_type_ratio': ellipse_type_ratio,
         'ellipse_aspect_range': ellipse_aspect_range,
+        'ellipse_rotate_range': ellipse_rotate_range,
+        'color_ratio': color_ratio,
         'wl_image_path_list': wl_image_path_list,
         'bg_image_path_list': bg_image_path_list,
         'font_path_list': font_path_list,
@@ -800,7 +895,8 @@ def run_generate(title_txt_path,
                 success += 1
                 shape_name = '圆形' if result['shape'] == 'circle' else f"椭圆-{result['ellipse_type']}"
                 print(f"[{done}/{total}] 成功 {SEAL_DIR_NAME}/{result['index']}.jpg "
-                      f"类型={shape_name} 标题={result['title']} 小标题={result['mid']} 数字={result['down']}")
+                      f"类型={shape_name} 颜色={result['color']} 标题={result['title']} "
+                      f"小标题={result['mid']} 数字={result['down']}")
             else:
                 print(f"[{done}/{total}] 失败 {result['index']} 标题={result['title']} 错误={result['error']}")
 
@@ -835,8 +931,12 @@ if __name__ == '__main__':
     }
     # 椭圆长轴 / 短轴比例范围
     ellipse_aspect_range = (1.3, 1.7)
+    # 椭圆印章随机旋转角度范围（度），默认全角度随机；如需仅小角度倾斜可改为 (-45, 45)
+    ellipse_rotate_range = (-180, 180)
+    # 印章颜色比例：红章 / 蓝章
+    color_ratio = {'red': 0.65, 'blue': 0.35}
 
-    wl_path = 'wl_images'                    # 纹理图片路径（未实际使用）
+    wl_path = 'wl_images'                    # 纹理图片路径，为空时会自动生成纹理
     bg_path = 'bg_images'                    # 背景图片路径
     font_path = 'fonts'                      # 字体文件路径
     # ================================================
@@ -850,6 +950,8 @@ if __name__ == '__main__':
         shape_ratio=shape_ratio,
         ellipse_type_ratio=ellipse_type_ratio,
         ellipse_aspect_range=ellipse_aspect_range,
+        ellipse_rotate_range=ellipse_rotate_range,
+        color_ratio=color_ratio,
         process_num=process_num,
         wl_path=wl_path,
         bg_path=bg_path,
