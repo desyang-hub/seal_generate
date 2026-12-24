@@ -8,7 +8,8 @@ sealGenerateTxt.py
 3. 下环数字保持随机生成；
 4. 使用 multiprocessing.Pool 多进程并发生成，提升批量生成效率；
 5. 输出结构：纯印章保存到 {make_path}/seals/{index}.jpg，
-   合成印章保存到 {make_path}/images/{index}.jpg，二者文件名同名；
+   合成印章保存到 {make_path}/images/{index}.jpg，二者文件名同名且尺寸一致；
+   合成印章裁剪图边长在 join_size_range（如 200~300）内随机；
    同时生成 {make_path}/labels.txt，每行格式为：文件名,标签（每个印章仅一行，不带目录路径）。
 
 运行：
@@ -97,6 +98,7 @@ class Stamp:
                  img_bg_path='bg_images/bg0.jpg',
                  save_path="make_data",  # 纯印章保存图片路径
                  save_join_path=None,  # 合成印章保存图片路径，默认与 save_path 相同
+                 join_size_range=(200, 300),  # 合成印章裁剪图边长范围（像素）
                  save_name='stamp'
                  ):
 
@@ -104,6 +106,7 @@ class Stamp:
         self.img_bg_path = img_bg_path  # 背景图路径
         self.save_path = save_path  # 纯印章保存图片路径
         self.save_join_path = save_join_path if save_join_path is not None else save_path  # 合成印章保存图片路径
+        self.join_size_range = join_size_range  # 合成印章裁剪图边长范围
         self.save_name = save_name
 
         self.fill = fill  # 印章颜色
@@ -264,25 +267,46 @@ class Stamp:
             b_w, b_h = background.size
             f_w, f_h = foreground.size
 
-            # 进行随机缩放
+            # 最终裁剪出的合成图边长在设定范围内随机
+            low, high = self.join_size_range
+            if low > high:
+                low, high = high, low
+            target = random.randint(low, high)
+
+            # 若背景小于目标裁剪尺寸，则等比例放大背景
+            if b_w < target or b_h < target:
+                scale = max(target / b_w, target / b_h)
+                b_w, b_h = max(target, int(b_w * scale)), max(target, int(b_h * scale))
+                background = background.resize((b_w, b_h))
+
+            # 对印章进行随机缩放，同时保证印章不超过目标裁剪区域
             scale_factor = random.uniform(0.4, 1)
-            foreground = foreground.resize((int(f_w * scale_factor), int(f_h * scale_factor)))
-            f_w, f_h = foreground.size
+            max_f = max(f_w, f_h)
+            if max_f * scale_factor > target:
+                scale_factor = target / max_f
+            f_w, f_h = max(1, int(f_w * scale_factor)), max(1, int(f_h * scale_factor))
+            foreground = foreground.resize((f_w, f_h))
 
-            if f_w > b_w or f_h > b_h:
-                background = background.resize((f_w, f_h))
-                b_w, b_h = background.size
+            # 在背景上随机选取 target x target 的裁剪区域
+            crop_x = random.randint(0, b_w - target)
+            crop_y = random.randint(0, b_h - target)
 
-            x = random.randint(0, b_w - f_w)
-            y = random.randint(0, b_h - f_h)
+            # 将印章粘贴在裁剪区域内的随机位置，保证印章完整落在裁剪区域内
+            paste_x = random.randint(crop_x, crop_x + target - f_w)
+            paste_y = random.randint(crop_y, crop_y + target - f_h)
 
-            background.paste(im=foreground, box=(x, y), mask=foreground)
-            background = background.crop((x, y, x + f_w, y + f_h))
-            self.join_img = background
+            background.paste(im=foreground, box=(paste_x, paste_y), mask=foreground)
+            self.join_img = background.crop((crop_x, crop_y, crop_x + target, crop_y + target))
 
     def save_stamp(self):
         if self.img:
-            self.img.convert("RGB").save(os.path.join(self.save_path, self.save_name + '.jpg'))
+            # 先合成到白色背景，避免透明区域在缩放后变黑
+            seal_img = Image.new("RGB", self.img.size, (255, 255, 255))
+            seal_img.paste(self.img, (0, 0), self.img.split()[3])
+            # 纯印章尺寸与对应合成印章尺寸保持一致
+            if self.join_img is not None:
+                seal_img = seal_img.resize(self.join_img.size, resample=Image.LANCZOS)
+            seal_img.save(os.path.join(self.save_path, self.save_name + '.jpg'))
 
     def save_join_stamp(self):
         if self.join_img:
@@ -391,6 +415,7 @@ def render_one(task):
         stamp.img_wl_path = random.choice(config['wl_image_path_list'])
         stamp.ch_font = random.choice(config['font_path_list'])
         stamp.img_bg_path = random.choice(config['bg_image_path_list'])
+        stamp.join_size_range = config['join_size_range']
         stamp.save_name = str(index)
         ########################################
 
@@ -415,12 +440,20 @@ def run_generate(title_txt_path,
                  make_path='make_data',
                  down_num=(3, 8),
                  process_num=4,
+                 join_size_range=(200, 300),
                  wl_path='wl_images',
                  bg_path='bg_images',
                  font_path='fonts'):
     """读取标题 txt 和小标题 txt，使用多进程批量生成印章。"""
     titles = load_lines(title_txt_path)
     mid_list = load_lines(mid_txt_path)
+
+    join_low, join_high = join_size_range
+    if join_low > join_high:
+        join_low, join_high = join_high, join_low
+    if join_low <= 0:
+        raise ValueError(f'合成印章裁剪范围必须大于0: {join_size_range}')
+    join_size_range = (join_low, join_high)
 
     os.makedirs(make_path, exist_ok=True)
 
@@ -442,6 +475,7 @@ def run_generate(title_txt_path,
         'make_path': make_path,
         'mid_list': mid_list,
         'down_num': down_num,
+        'join_size_range': join_size_range,
         'wl_image_path_list': wl_image_path_list,
         'bg_image_path_list': bg_image_path_list,
         'font_path_list': font_path_list,
@@ -485,6 +519,7 @@ if __name__ == '__main__':
     mid_txt_path = 'dicts/mid_titles.txt'    # 小标题文件，每行一个候选小标题
     make_path = 'make_data'                  # 生成数据保存路径
     down_num = (3, 8)                        # 下圈数字个数范围
+    join_size_range = (200, 300)             # 合成印章裁剪图边长范围（像素），随机取值
     process_num = min(8, max(1, (os.cpu_count() or 4) - 1))  # 并发进程数，可按需调整
 
     wl_path = 'wl_images'                    # 纹理图片路径（未实际使用）
@@ -497,6 +532,7 @@ if __name__ == '__main__':
         mid_txt_path=mid_txt_path,
         make_path=make_path,
         down_num=down_num,
+        join_size_range=join_size_range,
         process_num=process_num,
         wl_path=wl_path,
         bg_path=bg_path,
